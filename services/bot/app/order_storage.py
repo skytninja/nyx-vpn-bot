@@ -54,7 +54,9 @@ def order(order_id):
 
 def open_order(tg_id):
     return query(
-        "SELECT * FROM vpn_orders WHERE tg_id=%s AND status IN ('draft','submitted','applying')",
+        """SELECT * FROM vpn_orders WHERE tg_id=%s AND status IN ('draft','submitted','applying')
+           ORDER BY CASE status WHEN 'applying' THEN 0 WHEN 'submitted' THEN 1 ELSE 2 END, id
+           LIMIT 1""",
         (tg_id,),
     )
 

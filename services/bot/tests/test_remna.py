@@ -240,8 +240,8 @@ async def test_trial_created_once_and_cannot_be_approved_as_payment(monkeypatch)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("value", ["0", "121", "99999999999999999999"])
-async def test_invalid_month_count(value, monkeypatch):
+@pytest.mark.parametrize("value", ["0", "7", "99999999999999999999"])
+async def test_invalid_month_count(value):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
@@ -249,11 +249,11 @@ async def test_invalid_month_count(value, monkeypatch):
 
     message = SimpleNamespace(text=value, answer=AsyncMock())
     await payment.select_months(message, AsyncMock())
-    assert "от 1 до 120" in message.answer.call_args.args[0]
+    assert "от 1 до 6" in message.answer.call_args.args[0]
 
 
 @pytest.mark.asyncio
-async def test_arbitrary_month_count_shows_offer_without_creating_order(monkeypatch):
+async def test_supported_month_count_shows_offer_without_creating_order(monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
@@ -262,11 +262,11 @@ async def test_arbitrary_month_count_shows_offer_without_creating_order(monkeypa
     monkeypatch.setattr(payment, "get_payment_amount", lambda: 150)
     monkeypatch.setattr(payment, "get_payment_days", lambda: 30)
     message = SimpleNamespace(
-        text="7", from_user=SimpleNamespace(id=100), answer=AsyncMock()
+        text="6", from_user=SimpleNamespace(id=100), answer=AsyncMock()
     )
     await payment.select_months(message, AsyncMock())
     text = message.answer.call_args.args[0]
-    assert "7 мес. (210 дней)" in text and "1050 ₽" in text
+    assert "6 мес. (180 дней)" in text and "900 ₽" in text
     assert orders.query("SELECT COUNT(*) AS c FROM vpn_orders")["c"] == 0
 
 

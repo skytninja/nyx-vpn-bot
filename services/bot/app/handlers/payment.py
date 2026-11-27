@@ -1,4 +1,9 @@
-"""Purchase preview for moderation; payment processing is not connected yet."""
+"""Choose a subscription term and start a Platega checkout."""
+
+import logging
+
+import httpx
+from psycopg2 import Error as DatabaseError
 
 from aiogram import F, Router
 from aiogram.filters import Command, StateFilter
@@ -11,11 +16,14 @@ from aiogram.types import (
     Message,
 )
 
-from app.config import get_payment_amount, get_payment_days
+from app.config import get_payment_amount, get_payment_days, sales_enabled
 from app.keyboards.menu import main_menu_keyboard
+from app.services import platega
+from app.services.subscriptions import PurchaseUnavailable
 
 router = Router()
-PAYMENT_UNAVAILABLE = "Оплата временно недоступна. Платёжная система ещё не подключена."
+logger = logging.getLogger(__name__)
+PAYMENT_UNAVAILABLE = "Оплата временно недоступна. Попробуйте позже."
 
 
 class PaymentStates(StatesGroup):
@@ -37,10 +45,10 @@ def purchase_text(months: int) -> str:
     )
 
 
-def purchase_keyboard() -> InlineKeyboardMarkup:
+def purchase_keyboard(months: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="Оплатить", callback_data="checkout:pay")],
+            [InlineKeyboardButton(text="Оплатить", callback_data=f"checkout:pay:{months}")],
             [
                 InlineKeyboardButton(
                     text="Изменить срок", callback_data="checkout:months"
@@ -56,7 +64,7 @@ async def show_purchase(message: Message, state: FSMContext):
         purchase_text(1)
         + "\n\nДля другого срока введите количество месяцев от 1 до 6. "
         "Для отмены — /cancel.",
-        reply_markup=purchase_keyboard(),
+        reply_markup=purchase_keyboard(1),
     )
 
 
@@ -79,7 +87,8 @@ async def select_months(message: Message, state: FSMContext):
         await message.answer("Введите количество месяцев от 1 до 6.")
         return
     await state.clear()
-    await message.answer(purchase_text(int(raw)), reply_markup=purchase_keyboard())
+    months = int(raw)
+    await message.answer(purchase_text(months), reply_markup=purchase_keyboard(months))
 
 
 @router.callback_query(F.data == "checkout:months")
@@ -94,9 +103,51 @@ async def change_months(callback: CallbackQuery, state: FSMContext):
 
 
 @router.callback_query(F.data == "checkout:pay")
-async def pay_unavailable(callback: CallbackQuery):
-    # No transactions, orders, callbacks to a provider, or access grants in this stage.
-    await callback.answer(PAYMENT_UNAVAILABLE, show_alert=True)
+async def outdated_checkout(callback: CallbackQuery):
+    await callback.answer("Откройте «Купить подписку» заново.", show_alert=True)
+
+
+@router.callback_query(F.data.regexp(r"^checkout:pay:[1-6]$"))
+async def pay(callback: CallbackQuery, state: FSMContext):
+    if not sales_enabled() or not platega.credentials():
+        await callback.answer(PAYMENT_UNAVAILABLE, show_alert=True)
+        return
+    if not isinstance(callback.message, Message) or callback.message.chat.type != "private":
+        await callback.answer("Откройте личный чат с ботом.", show_alert=True)
+        return
+    await callback.answer()
+    await state.clear()
+    months = int(callback.data[-1])
+    try:
+        bot = await callback.bot.me()
+        entry = await platega.create_checkout(
+            callback.from_user.id,
+            callback.from_user.username,
+            months,
+            months * get_payment_days(),
+            months * get_payment_amount(),
+            f"https://t.me/{bot.username}",
+        )
+    except PurchaseUnavailable as exc:
+        await callback.message.answer(str(exc))
+        return
+    except (httpx.HTTPError, DatabaseError, RuntimeError, ValueError, KeyError, TypeError):
+        logger.exception("Could not create Platega checkout for %s", callback.from_user.id)
+        await callback.message.answer(PAYMENT_UNAVAILABLE)
+        return
+    prefix = (
+        "У вас уже есть счёт на другой срок. Новый срок можно выбрать после отмены счёта.\n"
+        if entry["months"] != months
+        else ""
+    )
+    await callback.message.answer(
+        prefix + f"К оплате {entry['amount']} ₽ за {entry['days']} дней.",
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="Оплатить через Platega", url=entry["checkout_url"])]
+            ],
+        ),
+    )
 
 
 @router.message(

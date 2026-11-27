@@ -12,6 +12,10 @@ from app.storage import (
 from app.vpn_instructions import vpn_instructions
 
 
+class PurchaseUnavailable(RuntimeError):
+    """A known account state that prevents checkout."""
+
+
 def save_user(tg_id, client, user):
     orders.bind(tg_id, user)
     old = get_subscription_meta(tg_id)
@@ -41,14 +45,14 @@ async def sync_user(tg_id, client):
 def assert_new_user_allowed(tg_id):
     # Preserve unmatched migrated records for manual review; never guess ownership by name.
     if get_subscription_meta(tg_id):
-        raise RuntimeError("Подписка требует сверки. Напишите @nyxsupportvpn.")
+        raise PurchaseUnavailable("Подписка требует сверки. Напишите @nyxsupportvpn.")
     pending = orders.query(
         """SELECT 1 FROM pending_subscriptions p JOIN users u
         ON lower(ltrim(u.username,'@'))=p.username WHERE u.tg_id=%s""",
         (tg_id,),
     )
     if pending:
-        raise RuntimeError("Подписка требует сверки. Напишите @nyxsupportvpn.")
+        raise PurchaseUnavailable("Подписка требует сверки. Напишите @nyxsupportvpn.")
 
 
 async def apply_order(order_id, allow_trial=False):
@@ -69,6 +73,11 @@ async def apply_order(order_id, allow_trial=False):
         )
         if entry["status"] not in allowed:
             raise RuntimeError("Заказ не ожидает подтверждения")
+        if entry["status"] != "applying" and orders.query(
+            "SELECT id FROM vpn_orders WHERE tg_id=%s AND status='applying'",
+            (tg_id,),
+        ):
+            raise RuntimeError("Предыдущий заказ ещё активируется")
         client = RemnawaveClient()
         try:
             user = await sync_user(tg_id, client)
@@ -123,8 +132,8 @@ async def check_purchase(tg_id):
         if not user:
             assert_new_user_allowed(tg_id)
         elif is_unlimited(user):
-            raise RuntimeError("У вас бессрочная подписка. Продление не требуется.")
+            raise PurchaseUnavailable("У вас бессрочная подписка. Продление не требуется.")
         elif user["status"] in ("DISABLED", "LIMITED"):
-            raise RuntimeError("Аккаунт требует сверки. Напишите @nyxsupportvpn.")
+            raise PurchaseUnavailable("Аккаунт требует сверки. Напишите @nyxsupportvpn.")
     finally:
         await client.close()

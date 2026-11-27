@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from aiohttp import web
 from aiogram import Bot, Dispatcher
 from aiogram.fsm.storage.redis import RedisStorage
 from aiogram.types import BotCommand
@@ -8,6 +9,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from app.config import get_bot_token, get_redis_url
 from app.notifications import notify_subscriptions
 from app.preflight import run_preflight
+from app.services import platega
 from app.services.server_monitor import check_all_servers
 from app.storage import init_db
 
@@ -45,10 +47,17 @@ async def main():
     dp.include_router(cabinet.router)
     dp.include_router(servers.router)
     dp.include_router(admin.router)
+    webhook_runner = web.AppRunner(platega.webhook_app())
     try:
+        await webhook_runner.setup()
+        await web.TCPSite(webhook_runner, "0.0.0.0", 8082).start()
+        if platega.credentials():
+            scheduler.add_job(platega.reconcile_pending, "interval", minutes=1)
+            scheduler.add_job(platega.deliver_orders, "interval", seconds=15, args=[bot])
         await dp.start_polling(bot)
     finally:
         scheduler.shutdown(wait=False)
+        await webhook_runner.cleanup()
 
 
 if __name__ == "__main__":

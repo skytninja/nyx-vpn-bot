@@ -2,13 +2,14 @@
 
 import importlib
 from datetime import datetime, timezone
+from unittest.mock import AsyncMock
 
 import pytest
 from aiogram import Bot, Dispatcher
 from aiogram.client.session.base import BaseSession
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.methods import AnswerCallbackQuery, SendMessage
-from aiogram.types import Update
+from aiogram.methods import AnswerCallbackQuery, GetMe, SendMessage
+from aiogram.types import Update, User
 from app import order_storage as orders
 
 
@@ -22,6 +23,8 @@ class RecordingSession(BaseSession):
 
     async def make_request(self, bot, method, timeout=None):
         self.calls.append(method)
+        if isinstance(method, GetMe):
+            return User(id=bot.id, is_bot=True, first_name="NYX", username="nyx_example_bot")
         return True
 
     async def stream_content(self, *args, **kwargs):
@@ -100,7 +103,7 @@ async def test_offer_accessible_while_sales_paused(flow, entry):
     assert "Тариф «NYX VPN»" in message.text
     assert "1 мес. (30 дней)" in message.text and "190 ₽" in message.text
     assert any(
-        button.text == "Оплатить" and button.callback_data == "checkout:pay"
+        button.text.startswith("Оплатить") and button.callback_data == "checkout:pay:1"
         for row in message.reply_markup.inline_keyboard
         for button in row
     )
@@ -111,11 +114,12 @@ async def test_offer_accessible_while_sales_paused(flow, entry):
 @pytest.mark.asyncio
 async def test_custom_period_and_repeated_payment_clicks_never_grant_access(flow):
     await feed(flow, text="💳 Купить подписку")
-    calls = await feed(flow, text="7")
+    calls = await feed(flow, text="3")
     offer = last_message(calls)
-    assert "7 мес. (210 дней)" in offer.text and "1330 ₽" in offer.text
+    assert "3 мес. (90 дней)" in offer.text and "570 ₽" in offer.text
+    assert offer.reply_markup.inline_keyboard[0][0].callback_data == "checkout:pay:3"
     for _ in range(2):
-        calls = await feed(flow, callback="checkout:pay")
+        calls = await feed(flow, callback="checkout:pay:3")
         result = calls[-1]
         assert isinstance(result, AnswerCallbackQuery) and result.show_alert
         assert "Оплата временно недоступна" in result.text
@@ -125,9 +129,35 @@ async def test_custom_period_and_repeated_payment_clicks_never_grant_access(flow
 @pytest.mark.asyncio
 async def test_change_period_button(flow):
     await feed(flow, callback="checkout:months")
-    calls = await feed(flow, text="12")
-    assert "2280 ₽" in last_message(calls).text
+    calls = await feed(flow, text="4")
+    assert "760 ₽" in last_message(calls).text
     assert_no_payment_writes()
+
+
+@pytest.mark.asyncio
+async def test_selected_period_opens_platega_checkout(flow, monkeypatch):
+    from app.handlers import payment
+
+    monkeypatch.setattr(payment, "sales_enabled", lambda: True)
+    monkeypatch.setattr(payment.platega, "credentials", lambda: {"X-Secret": "test"})
+    checkout = AsyncMock(
+        return_value={
+            "months": 3,
+            "days": 90,
+            "amount": 570,
+            "checkout_url": "https://pay.example.test/order",
+        }
+    )
+    monkeypatch.setattr(payment.platega, "create_checkout", checkout)
+    await feed(flow, text="/buy")
+    calls = await feed(flow, text="3")
+    callback = last_message(calls).reply_markup.inline_keyboard[0][0].callback_data
+    message = last_message(await feed(flow, callback=callback))
+    button = message.reply_markup.inline_keyboard[0][0]
+    assert "570 ₽" in message.text and "90 дней" in message.text
+    assert button.text == "Оплатить через Platega"
+    assert button.url == "https://pay.example.test/order"
+    checkout.assert_awaited_once_with(100, None, 3, 90, 570, "https://t.me/nyx_example_bot")
 
 
 @pytest.mark.asyncio
@@ -144,12 +174,18 @@ async def test_invalid_period_does_not_offer_payment(flow, value):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "callback",
-    ["payment:approve:100", "payment:reject:100", "order:approve:1", "order:reject:1"],
+    [
+        "payment:approve:100",
+        "payment:reject:100",
+        "order:approve:1",
+        "order:reject:1",
+        "checkout:pay",
+    ],
 )
 async def test_old_admin_buttons_cannot_extend_or_reject_orders(flow, callback):
     calls = await feed(flow, callback=callback)
     assert isinstance(calls[-1], AnswerCallbackQuery)
-    assert "больше не используется" in calls[-1].text
+    assert "Откройте «Купить подписку»" in calls[-1].text
     assert_no_payment_writes()
 
 
@@ -190,6 +226,7 @@ async def test_six_month_limit_and_valid_maximum(flow):
     calls = await feed(flow, text="6")
     offer = last_message(calls)
     assert "6 мес. (180 дней)" in offer.text and "1140 ₽" in offer.text
+    await feed(flow, callback="checkout:months")
     calls = await feed(flow, text="7")
     assert "от 1 до 6" in last_message(calls).text
     assert_no_payment_writes()
