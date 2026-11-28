@@ -2,6 +2,7 @@
 
 import logging
 import os
+from decimal import Decimal
 from hmac import compare_digest
 from json import JSONDecodeError
 from urllib.parse import urlsplit
@@ -83,6 +84,27 @@ async def create_checkout(tg_id, username, months, days, amount, return_url):
         )
 
 
+def matches_amount(data, expected):
+    amount = data["paymentDetails"]["amount"]
+    if type(amount) not in (int, float):
+        return False
+    if amount == expected:
+        return True
+    # Platega can include the buyer's fee in paymentDetails.amount.
+    commission = data.get("comission")
+    paid = data.get("paidAmount")
+    if (
+        data.get("status") != "CONFIRMED"
+        or data.get("comissionType") != 0
+        or type(commission) not in (int, float)
+        or type(paid) not in (int, float)
+        or not 0 < commission < amount
+        or paid != amount
+    ):
+        return False
+    return Decimal(str(amount)) - Decimal(str(commission)) == expected
+
+
 async def reconcile(entry):
     transaction_id = str(entry["provider_transaction_id"])
     data = await request("GET", f"/transaction/{transaction_id}")
@@ -91,8 +113,7 @@ async def reconcile(entry):
         str(UUID(data["id"])) != transaction_id
         or data["payload"] != entry["provider_payload"]
         or details["currency"] != "RUB"
-        or type(details["amount"]) not in (int, float)
-        or details["amount"] != entry["amount"]
+        or not matches_amount(data, entry["amount"])
     ):
         raise ValueError("Platega transaction does not match order")
     status = data["status"]

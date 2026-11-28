@@ -25,7 +25,7 @@ HEADERS = {"X-MerchantId": "test-merchant", "X-Secret": "test-key"}
 def provider(monkeypatch):
     monkeypatch.setenv("PLATEGA_MERCHANT_ID", HEADERS["X-MerchantId"])
     monkeypatch.setenv("PLATEGA_API_KEY", HEADERS["X-Secret"])
-    state = SimpleNamespace(status="PENDING", amount=570, payload=None, posts=0)
+    state = SimpleNamespace(status="PENDING", amount=570, payload=None, posts=0, fee={})
 
     def reply(request):
         assert request.headers["X-MerchantId"] == HEADERS["X-MerchantId"]
@@ -53,6 +53,7 @@ def provider(monkeypatch):
                 "status": state.status,
                 "payload": state.payload,
                 "paymentDetails": {"amount": state.amount, "currency": "RUB"},
+                **state.fee,
             }
         )
 
@@ -70,7 +71,8 @@ async def create_checkout():
 
 
 @pytest.mark.asyncio
-async def test_payment_confirms_and_extends_existing_subscription_once(provider, monkeypatch):
+@pytest.mark.parametrize("with_fee", [False, True])
+async def test_payment_confirms_and_extends_existing_subscription_once(provider, monkeypatch, with_fee):
     panel = Panel(account())
     monkeypatch.setattr(subscriptions, "RemnawaveClient", lambda: panel)
     storage.ensure_user(100, "test")
@@ -88,6 +90,9 @@ async def test_payment_confirms_and_extends_existing_subscription_once(provider,
     async with TestClient(TestServer(platega.webhook_app())) as client:
         body = {"id": TRANSACTION_ID, "status": "CONFIRMED"}
         provider.status = "CONFIRMED"
+        if with_fee:
+            provider.amount = 615.6
+            provider.fee = {"comissionType": 0, "comission": 45.6, "paidAmount": 615.6}
         assert (await client.post(platega.WEBHOOK_PATH, json=body)).status == 401
         assert orders.order(checkout["id"])["status"] == "draft"
         for _ in range(2):
