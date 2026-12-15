@@ -6,6 +6,7 @@ from aiogram.fsm.storage.redis import RedisStorage
 from aiogram.types import BotCommand
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
+from app.attendance import AttendanceMiddleware, EKB, deliver_report, first_report_date
 from app.config import get_bot_token, get_redis_url
 from app.notifications import notify_subscriptions
 from app.preflight import run_preflight
@@ -24,6 +25,12 @@ async def main():
     scheduler = AsyncIOScheduler()
     scheduler.add_job(notify_subscriptions, "interval", hours=1, args=[bot])
     scheduler.add_job(check_all_servers, "interval", hours=5)
+    attendance_start = first_report_date()
+    if attendance_start:
+        scheduler.add_job(
+            deliver_report, "cron", minute="*/5", timezone=EKB,
+            kwargs={"start_date": attendance_start}, max_instances=1,
+        )
     scheduler.start()
 
     # Run initial server check in background so cache is warm
@@ -41,6 +48,7 @@ async def main():
     except Exception:
         logging.warning("Failed to set bot commands (will retry later)")
     dp = Dispatcher(storage=RedisStorage.from_url(get_redis_url()))
+    dp.update.outer_middleware(AttendanceMiddleware())
     dp.include_router(start.router)
     dp.include_router(payment.router)
     dp.include_router(referral.router)
